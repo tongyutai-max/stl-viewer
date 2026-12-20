@@ -44,6 +44,8 @@ button:hover,.btn-file:hover{background:#3a4050}button.on{background:#2f6fd0;bor
       <button id="bSpace">Local axes</button>
       <button id="bDesel">Deselect</button>
       <button id="bResetSel">Reset</button>
+      <button id="bMeasure">Measure (D)</button>
+      <button id="bMClear">Clear measure</button>
     </div>
     <div id="hint">Click a structure to select it</div>
   </div>
@@ -54,10 +56,10 @@ button:hover,.btn-file:hover{background:#3a4050}button.on{background:#2f6fd0;bor
 
     <div class="sec">
       <label class="btn-file btn-primary">
-        Choose STL Files from Device
-        <input type="file" id="fileIn" multiple accept=".stl" style="display:none">
+        Choose STL or Mimics (.mcs) Files
+        <input type="file" id="fileIn" multiple accept=".stl,.mcs" style="display:none">
       </label>
-      <div id="dropMsg">Select one or more STL files from your iPhone (Files / iCloud) or PC. Data never leaves your device.</div>
+      <div id="dropMsg">Select one or more STL files, or a Mimics .mcs project, from your iPhone (Files / iCloud) or PC. Data never leaves your device. Very large .mcs files may not open on phones; convert them on a PC first.</div>
     </div>
 
     <div class="sec" id="allSec" style="display:none">
@@ -142,6 +144,25 @@ const items = []; let selected = null; const box = new THREE.Box3();
 const list = document.getElementById('list');
 const loader = new STLLoader();
 
+function addGeo(geo, name) {
+  geo.computeVertexNormals();
+  geo.computeBoundingBox();
+  const c = new THREE.Vector3();
+  geo.boundingBox.getCenter(c);
+  geo.translate(-c.x, -c.y, -c.z);
+  const col = colorFor(name, items.length);
+  const mat = new THREE.MeshStandardMaterial({ color: col, roughness: 0.55, metalness: 0.05, side: THREE.DoubleSide });
+  mat.clippingPlanes = clipOn ? [plane] : [];
+  const mesh = new THREE.Mesh(geo, mat);
+  mesh.position.copy(c);
+  scene.add(mesh);
+  const it = { name, mesh, mat, mode: 'visible', opacity: 0.35, home: { p: c.clone(), q: mesh.quaternion.clone() } };
+  mesh.userData.item = it;
+  items.push(it);
+  buildRow(it);
+  document.getElementById('cnt').textContent = items.length;
+}
+
 async function handleFiles(files) {
   if (!files || !files.length) return;
   document.getElementById('dropMsg').style.display = 'none';
@@ -149,26 +170,13 @@ async function handleFiles(files) {
   document.getElementById('clipSec').style.display = '';
   document.getElementById('listSec').style.display = '';
 
-  let i = items.length;
   for (const file of files) {
-    if (!file.name.toLowerCase().endsWith('.stl')) continue;
-    const buf = await file.arrayBuffer();
-    const geo = loader.parse(buf);
-    geo.computeVertexNormals();
-    geo.computeBoundingBox();
-    const c = new THREE.Vector3();
-    geo.boundingBox.getCenter(c);
-    geo.translate(-c.x, -c.y, -c.z);
-    const col = colorFor(file.name, i++);
-    const mat = new THREE.MeshStandardMaterial({ color: col, roughness: 0.55, metalness: 0.05, side: THREE.DoubleSide });
-    mat.clippingPlanes = clipOn ? [plane] : [];
-    const mesh = new THREE.Mesh(geo, mat);
-    mesh.position.copy(c);
-    scene.add(mesh);
-    const it = { name: file.name.replace(/\.stl$/i, ''), mesh, mat, mode: 'visible', opacity: 0.35, home: { p: c.clone(), q: mesh.quaternion.clone() } };
-    mesh.userData.item = it;
-    items.push(it);
-    buildRow(it);
+    const ln = file.name.toLowerCase();
+    if (ln.endsWith('.stl')) {
+      addGeo(loader.parse(await file.arrayBuffer()), file.name.replace(/\.stl$/i, ''));
+    } else if (ln.endsWith('.mcs')) {
+      await loadMcs(file);
+    }
   }
   document.getElementById('cnt').textContent = items.length;
   box.makeEmpty();
@@ -266,7 +274,9 @@ renderer.domElement.addEventListener('pointerup', e => {
   const r = renderer.domElement.getBoundingClientRect();
   mp.set((e.clientX - r.left) / r.width * 2 - 1, -(e.clientY - r.top) / r.height * 2 + 1);
   ray.setFromCamera(mp, camera);
-  const hit = ray.intersectObjects(items.filter(t => t.mesh.visible).map(t => t.mesh), false)[0];
+  const hits = ray.intersectObjects(items.filter(t => t.mesh.visible).map(t => t.mesh), false);
+  if (measuring) { const h = hits.find(x => !clipOn || plane.distanceToPoint(x.point) >= 0); if (h) addMeasurePoint(h.point); return; }
+  const hit = hits[0];
   select(hit ? hit.object.userData.item : null);
 });
 
@@ -303,6 +313,112 @@ document.querySelectorAll('[data-ax]').forEach(b => b.onclick = e => {
 });
 
 document.getElementById('fileIn').addEventListener('change', e => handleFiles(e.target.files));
+
+// ---------- Mimics .mcs support (runs fully in the browser) ----------
+const MCS_SCALE = 1e-4;
+let SQLJS = null;
+function loadScript(src){return new Promise((ok,bad)=>{const s=document.createElement('script');s.src=src;s.onload=ok;s.onerror=()=>bad(new Error('Could not load '+src));document.head.appendChild(s);});}
+async function getSql(){
+  if(SQLJS) return SQLJS;
+  const base='https://cdn.jsdelivr.net/npm/sql.js@1.10.3/dist/';
+  await loadScript(base+'sql-wasm.js');
+  SQLJS = await window.initSqlJs({locateFile:f=>base+f});
+  return SQLJS;
+}
+async function inflate(u8){
+  const ds=new DecompressionStream('deflate');
+  const out=new Response(new Blob([u8]).stream().pipeThrough(ds));
+  return new Uint8Array(await out.arrayBuffer());
+}
+function concatBytes(list){
+  let n=0;for(const a of list)n+=a.length;
+  const r=new Uint8Array(n);let o=0;for(const a of list){r.set(a,o);o+=a.length;}
+  return r;
+}
+function decodeMesh(vb,sb){
+  if(vb.length<36||vb.length%12||sb.length<12||sb.length%12) return null;
+  const v=new Int32Array(vb.buffer,vb.byteOffset,vb.length/4);
+  const f=new Int32Array(sb.buffer,sb.byteOffset,sb.length/4);
+  const nv=v.length/3;
+  for(let k=0;k<f.length;k++) if(f[k]<0||f[k]>=nv) return null;
+  const pos=new Float32Array(f.length*3);
+  for(let k=0;k<f.length;k++){const i=f[k]*3,o=k*3;pos[o]=v[i]*MCS_SCALE;pos[o+1]=v[i+1]*MCS_SCALE;pos[o+2]=v[i+2]*MCS_SCALE;}
+  const g=new THREE.BufferGeometry();
+  g.setAttribute('position',new THREE.BufferAttribute(pos,3));
+  return g;
+}
+async function hex(u8){
+  const h=new Uint8Array(await crypto.subtle.digest('SHA-1',u8));
+  return Array.from(h,b=>b.toString(16).padStart(2,'0')).join('');
+}
+async function loadMcs(file){
+  const hint=document.getElementById('hint');
+  hint.textContent='Reading Mimics project (large files can take a minute)...';
+  await new Promise(r=>setTimeout(r,30));
+  let db;
+  try{
+    const SQL=await getSql();
+    db=new SQL.Database(new Uint8Array(await file.arrayBuffer()));
+  }catch(err){
+    hint.textContent='Could not open this .mcs in the browser (file too large for this device?). Convert it on a PC with the desktop suite and load the STL files instead.';
+    console.error(err);return 0;
+  }
+  const meshes={};
+  const q=db.prepare('SELECT blob_id, blob_name FROM blobs');
+  while(q.step()){
+    const [id,name]=q.get();
+    const m=/^Stl\{(.+)\}_(vertices|surfaces)$/.exec(name||'');
+    if(m)(meshes[m[1]]=meshes[m[1]]||{})[m[2]]=id;
+  }
+  q.free();
+  const order=Object.values(meshes).filter(d=>d.vertices!==undefined&&d.surfaces!==undefined).sort((a,b)=>a.vertices-b.vertices);
+  const part=db.prepare('SELECT is_blob_compressed, blob_part_data FROM blobs_parts WHERE blob_id=? ORDER BY blob_part_number');
+  async function readBlob(id){
+    const chunks=[];part.bind([id]);
+    while(part.step()){const [comp,data]=part.get();chunks.push(comp?await inflate(data):data);}
+    part.reset();
+    return concatBytes(chunks);
+  }
+  const seen=new Set();let n=0,dup=0;
+  for(const d of order){
+    const vb=await readBlob(d.vertices),sb=await readBlob(d.surfaces);
+    const key=await hex(concatBytes([vb,sb]));
+    if(seen.has(key)){dup++;continue;}
+    seen.add(key);
+    const geo=decodeMesh(vb,sb);
+    if(!geo)continue;
+    n++;
+    addGeo(geo,'Part_'+String(n).padStart(3,'0'));
+    hint.textContent='Reading Mimics project... '+n+' / '+order.length;
+    await new Promise(r=>setTimeout(r,0));
+  }
+  part.free();db.close();
+  hint.textContent=n+' parts loaded from '+file.name+(dup?' ('+dup+' exact duplicates skipped)':'');
+  return n;
+}
+
+// ---------- Measure tool: click two points, distance in mm ----------
+let measuring=false;const mPts=[],mObjs=[];
+const bMeasure=document.getElementById('bMeasure'),bMClear=document.getElementById('bMClear');
+function hintMsg(s){document.getElementById('hint').textContent=s;}
+function mClear(){mObjs.splice(0).forEach(o=>{scene.remove(o);if(o.geometry)o.geometry.dispose();});mPts.length=0;if(measuring)hintMsg('Measure: tap two points on the model');}
+function addMeasurePoint(p){
+  if(mPts.length>=2)mClear();
+  mPts.push(p.clone());
+  const r=Math.max(...box.getSize(new THREE.Vector3()).toArray())||100;
+  const s=new THREE.Mesh(new THREE.SphereGeometry(r*0.006,16,12),new THREE.MeshBasicMaterial({color:0xffff00,depthTest:false}));
+  s.position.copy(p);s.renderOrder=999;scene.add(s);mObjs.push(s);
+  if(mPts.length===2){
+    const l=new THREE.Line(new THREE.BufferGeometry().setFromPoints(mPts),new THREE.LineBasicMaterial({color:0xffff00,depthTest:false}));
+    l.renderOrder=999;scene.add(l);mObjs.push(l);
+    const d=mPts[0].distanceTo(mPts[1]),v=mPts[1].clone().sub(mPts[0]);
+    hintMsg('Distance: '+d.toFixed(1)+' mm   (dx '+Math.abs(v.x).toFixed(1)+', dy '+Math.abs(v.y).toFixed(1)+', dz '+Math.abs(v.z).toFixed(1)+')');
+  } else hintMsg('Measure: tap the second point');
+}
+function setMeasure(on){measuring=on;bMeasure.classList.toggle('on',on);if(on){select(null);mClear();hintMsg('Measure: tap two points on the model');}else{mClear();select(null);}}
+bMeasure.onclick=()=>setMeasure(!measuring);
+bMClear.onclick=()=>mClear();
+addEventListener('keydown',e=>{if(e.key==='d'||e.key==='D')setMeasure(!measuring);});
 
 // Stop container gestures from interfering on panel / toolbar
 const stopEv = e => e.stopPropagation();
