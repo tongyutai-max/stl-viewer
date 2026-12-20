@@ -1,1 +1,315 @@
-docs/index.html with removeItem and clearAll
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<title>STL Anatomy Viewer - Web</title>
+<style>
+*{box-sizing:border-box}
+html,body{height:100%;width:100%;margin:0;padding:0;overflow:hidden;position:fixed;font:13px system-ui,-apple-system,sans-serif;background:#111;color:#ddd;-webkit-text-size-adjust:none}
+#app{display:flex;height:100%;height:100dvh;width:100%;overflow:hidden}
+#view{flex:1;position:relative;min-width:0;touch-action:none}
+#view canvas{display:block;width:100%;height:100%;touch-action:none}
+#panel{width:340px;overflow-y:auto;-webkit-overflow-scrolling:touch;background:#1b1d22;padding:12px;border-left:1px solid #333}
+h1{font-size:16px;margin:0 0 2px}.sub{font-size:11px;color:#888;margin-bottom:10px}h2{font-size:13px;margin:12px 0 6px;color:#9ab}
+button,.btn-file{background:#2c3038;color:#ddd;border:1px solid #444;border-radius:4px;padding:5px 9px;cursor:pointer;font-size:12px;touch-action:manipulation;-webkit-tap-highlight-color:transparent;display:inline-flex;align-items:center;justify-content:center}
+button:hover,.btn-file:hover{background:#3a4050}button.on{background:#2f6fd0;border-color:#4a8cf0;color:#fff}
+.btn-primary{background:#2f6fd0;border-color:#4a8cf0;color:#fff;font-weight:600;padding:7px 12px;width:100%}
+.row{display:flex;gap:4px;flex-wrap:wrap;margin:4px 0}
+#toolbar{position:absolute;top:8px;left:8px;display:flex;gap:4px;flex-wrap:wrap;z-index:2}
+#hint{position:absolute;bottom:8px;left:8px;font-size:12px;color:#aaa;pointer-events:none}
+.item{border:1px solid #333;border-radius:5px;padding:6px;margin-bottom:6px;background:#22252b}
+.item.sel{border-color:#ffd24a;background:#2a2820}
+.name{font-weight:600;cursor:pointer;word-break:break-all;display:flex;align-items:center;gap:6px;touch-action:manipulation}
+.sw{width:12px;height:12px;border-radius:50%;flex:none}
+.item input[type=range]{flex:1;min-width:60px;touch-action:manipulation}.item input[type=color]{width:30px;height:24px;padding:0;border:0;background:none}
+#dropMsg{text-align:center;padding:24px 12px;border:2px dashed #444;border-radius:8px;margin:10px 0;background:#17191e;color:#aaa}
+@media(max-width:700px){#app{flex-direction:column}#view{height:50%;height:50dvh;flex:none}#panel{flex:1;width:100%;min-height:0;border:0;border-top:1px solid #333}}
+</style>
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"
+  }
+}
+</script>
+</head>
+<body>
+<div id="app">
+  <div id="view">
+    <div id="toolbar">
+      <button id="bMove" class="on">Move (W)</button>
+      <button id="bRot">Rotate (E)</button>
+      <button id="bSpace">Local axes</button>
+      <button id="bDesel">Deselect</button>
+      <button id="bResetSel">Reset</button>
+    </div>
+    <div id="hint">Click a structure to select it</div>
+  </div>
+
+  <div id="panel">
+    <h1>STL Anatomy Viewer</h1>
+    <div class="sub">100% Client-side &bull; Private &bull; No uploads</div>
+
+    <div class="sec">
+      <label class="btn-file btn-primary">
+        Choose STL Files from Device
+        <input type="file" id="fileIn" multiple accept=".stl" style="display:none">
+      </label>
+      <div id="dropMsg">Select one or more STL files from your iPhone (Files / iCloud) or PC. Data never leaves your device.</div>
+    </div>
+
+    <div class="sec" id="allSec" style="display:none">
+      <h2>All structures</h2>
+      <div class="row">
+        <button data-all="visible">All visible</button>
+        <button data-all="transparent">All transparent</button>
+        <button data-all="hidden">All hide</button>
+      </div>
+      <div class="row">
+        <button id="bResetAll">Reset all positions</button>
+        <button id="bResetView">Reset camera</button>
+        <button id="bClearAll" style="color:#f88">Clear all</button>
+      </div>
+    </div>
+
+    <div class="sec" id="clipSec" style="display:none">
+      <h2>Clipping plane</h2>
+      <div class="row">
+        <button id="cEn">Clip off</button>
+        <button data-ax="x" class="on">X</button>
+        <button data-ax="y">Y</button>
+        <button data-ax="z">Z</button>
+        <button id="cFlip">Flip side</button>
+      </div>
+      <div class="row">
+        <input type="range" id="cPos" min="0" max="1000" value="500" style="flex:1">
+      </div>
+    </div>
+
+    <div class="sec" id="listSec" style="display:none">
+      <h2>Structures (<span id="cnt">0</span>)</h2>
+      <div id="list"></div>
+    </div>
+  </div>
+</div>
+
+<script type="module">
+import * as THREE from 'three';
+import { STLLoader } from 'three/addons/loaders/STLLoader.js';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { TransformControls } from 'three/addons/controls/TransformControls.js';
+
+const view = document.getElementById('view');
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+renderer.localClippingEnabled = true;
+view.prepend(renderer.domElement);
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x15171b);
+const camera = new THREE.PerspectiveCamera(40, 1, 0.1, 10000);
+camera.up.set(0, 0, 1);
+
+scene.add(new THREE.HemisphereLight(0xffffff, 0x444455, 1.0));
+const dl = new THREE.DirectionalLight(0xffffff, 1.6); scene.add(dl); scene.add(dl.target);
+const fill = new THREE.DirectionalLight(0xffffff, 0.6); fill.position.set(-1, -1, -1); scene.add(fill);
+
+const orbit = new OrbitControls(camera, renderer.domElement);
+orbit.enableDamping = true;
+const tc = new TransformControls(camera, renderer.domElement);
+tc.setSize(0.8);
+scene.add(tc);
+tc.addEventListener('dragging-changed', e => { orbit.enabled = !e.value; });
+
+const PAL = [0xe8d9b5, 0xd98a8a, 0x6fa8dc, 0x93c47d, 0xf6b26b, 0xb4a7d6, 0xffd966, 0x76a5af, 0xc27ba0, 0xa2c4c9];
+const HINTS = [
+  [/tumou?r|cancer|lesion|mass|carcinoma|gtv|ctv/i, 0xff2d2d],
+  [/mandib|maxill|bone|skull|teeth|tooth|jaw|hyoid|vertebra/i, 0xefe6cf],
+  [/tongue|floor|mucosa|gingiv|palate|lip|cheek|buccal/i, 0xe58fa0],
+  [/vessel|artery|carotid|vein|jugular/i, 0xd02020],
+  [/nerve/i, 0xffe14d], [/node|lymph/i, 0x4caf50], [/gland|parotid|submand/i, 0xe8a04a], [/airway|trachea|pharynx|larynx/i, 0x6fc3e8]
+];
+const colorFor = (n, i) => {
+  for (const [r, c] of HINTS) if (r.test(n)) return c;
+  return PAL[i % PAL.length];
+};
+
+const plane = new THREE.Plane(new THREE.Vector3(1, 0, 0), 0);
+let clipOn = false, clipAx = 'x', clipFlip = false;
+const items = []; let selected = null; const box = new THREE.Box3();
+const list = document.getElementById('list');
+const loader = new STLLoader();
+
+async function handleFiles(files) {
+  if (!files || !files.length) return;
+  document.getElementById('dropMsg').style.display = 'none';
+  document.getElementById('allSec').style.display = '';
+  document.getElementById('clipSec').style.display = '';
+  document.getElementById('listSec').style.display = '';
+
+  let i = items.length;
+  for (const file of files) {
+    if (!file.name.toLowerCase().endsWith('.stl')) continue;
+    const buf = await file.arrayBuffer();
+    const geo = loader.parse(buf);
+    geo.computeVertexNormals();
+    geo.computeBoundingBox();
+    const c = new THREE.Vector3();
+    geo.boundingBox.getCenter(c);
+    geo.translate(-c.x, -c.y, -c.z);
+    const col = colorFor(file.name, i++);
+    const mat = new THREE.MeshStandardMaterial({ color: col, roughness: 0.55, metalness: 0.05, side: THREE.DoubleSide });
+    mat.clippingPlanes = clipOn ? [plane] : [];
+    const mesh = new THREE.Mesh(geo, mat);
+    mesh.position.copy(c);
+    scene.add(mesh);
+    const it = { name: file.name.replace(/\.stl$/i, ''), mesh, mat, mode: 'visible', opacity: 0.35, home: { p: c.clone(), q: mesh.quaternion.clone() } };
+    mesh.userData.item = it;
+    items.push(it);
+    buildRow(it);
+  }
+  document.getElementById('cnt').textContent = items.length;
+  box.makeEmpty();
+  items.forEach(t => box.expandByObject(t.mesh));
+  resetView();
+  resize();
+}
+
+function buildRow(it) {
+  const d = document.createElement('div'); d.className = 'item';
+  d.innerHTML = `<div class="name"><span class="sw"></span><span></span></div>
+  <div class="row"><button data-m="visible" class="on">Visible</button><button data-m="transparent">Transparent</button><button data-m="hidden">Hide</button></div>
+  <div class="row"><input type="color"><input type="range" min="5" max="95" value="35"><button data-r="1">Reset</button><button data-del="1" style="color:#f88" title="Remove model">✕</button></div>`;
+  d.querySelector('.name span:last-child').textContent = it.name;
+  const col = d.querySelector('input[type=color]'), sl = d.querySelector('input[type=range]'), sw = d.querySelector('.sw');
+  col.value = '#' + it.mat.color.getHexString(); sw.style.background = col.value;
+  d.querySelector('.name').onclick = e => { e.stopPropagation(); select(it === selected ? null : it); };
+  d.querySelectorAll('[data-m]').forEach(b => b.onclick = e => { e.stopPropagation(); setMode(it, b.dataset.m); });
+  col.oninput = e => { e.stopPropagation(); it.mat.color.set(col.value); sw.style.background = col.value; };
+  sl.oninput = e => { e.stopPropagation(); it.opacity = sl.value / 100; setMode(it, 'transparent'); };
+  d.querySelector('[data-r]').onclick = e => { e.stopPropagation(); resetItem(it); };
+  d.querySelector('[data-del]').onclick = e => { e.stopPropagation(); removeItem(it); };
+  it.el = d; it.sl = sl; list.appendChild(d);
+}
+
+function setMode(it, m) {
+  it.mode = m; const M = it.mat;
+  it.mesh.visible = m !== 'hidden';
+  const tr = m === 'transparent';
+  if (M.transparent !== tr) { M.transparent = tr; M.depthWrite = !tr; M.needsUpdate = true; }
+  M.opacity = tr ? it.opacity : 1;
+  it.el.querySelectorAll('[data-m]').forEach(b => b.classList.toggle('on', b.dataset.m === m));
+  if (m === 'hidden' && selected === it) select(null);
+}
+
+function select(it) {
+  if (selected) selected.el.classList.remove('sel');
+  selected = it;
+  if (it) { it.el.classList.add('sel'); if (it.mode === 'hidden') setMode(it, 'visible'); tc.attach(it.mesh); }
+  else tc.detach();
+  document.getElementById('hint').textContent = it ? 'Selected: ' + it.name + ' (drag handles to move/rotate)' : 'Click a structure or name to select';
+}
+
+function removeItem(it) {
+  if (selected === it) select(null);
+  scene.remove(it.mesh);
+  if (it.mesh.geometry) it.mesh.geometry.dispose();
+  if (it.mat) it.mat.dispose();
+  const idx = items.indexOf(it);
+  if (idx !== -1) items.splice(idx, 1);
+  if (it.el && it.el.parentNode) it.el.parentNode.removeChild(it.el);
+  document.getElementById('cnt').textContent = items.length;
+  box.makeEmpty();
+  items.forEach(t => box.expandByObject(t.mesh));
+  if (items.length === 0) {
+    document.getElementById('dropMsg').style.display = '';
+    document.getElementById('allSec').style.display = 'none';
+    document.getElementById('clipSec').style.display = 'none';
+    document.getElementById('listSec').style.display = 'none';
+  }
+}
+function clearAll() {
+  while (items.length > 0) removeItem(items[items.length - 1]);
+}
+
+function resetItem(it) { it.mesh.position.copy(it.home.p); it.mesh.quaternion.copy(it.home.q); }
+function resetView() {
+  if (box.isEmpty()) return;
+  const s = box.getSize(new THREE.Vector3()), c = box.getCenter(new THREE.Vector3());
+  const r = Math.max(s.x, s.y, s.z) || 100;
+  camera.position.set(c.x, c.y - r * 2.2, c.z + r * 0.4);
+  camera.near = r / 100; camera.far = r * 50; camera.updateProjectionMatrix();
+  orbit.target.copy(c); orbit.update();
+}
+
+function setTool(m) { tc.setMode(m); bMove.classList.toggle('on', m === 'translate'); bRot.classList.toggle('on', m === 'rotate'); }
+const bMove = document.getElementById('bMove'), bRot = document.getElementById('bRot');
+bMove.onclick = () => setTool('translate'); bRot.onclick = () => setTool('rotate');
+document.getElementById('bSpace').onclick = function() {
+  const l = tc.space === 'world'; tc.setSpace(l ? 'local' : 'world'); this.textContent = l ? 'World axes' : 'Local axes';
+};
+document.getElementById('bDesel').onclick = () => select(null);
+document.getElementById('bResetSel').onclick = () => selected && resetItem(selected);
+document.getElementById('bResetAll').onclick = () => items.forEach(resetItem);
+document.getElementById('bResetView').onclick = resetView;
+document.getElementById('bClearAll').onclick = e => { e.stopPropagation(); clearAll(); };
+document.querySelectorAll('[data-all]').forEach(b => b.onclick = e => {
+  e.stopPropagation(); items.forEach(t => setMode(t, b.dataset.all));
+});
+
+const ray = new THREE.Raycaster(), mp = new THREE.Vector2(); let down = null;
+renderer.domElement.addEventListener('pointerdown', e => { down = [e.clientX, e.clientY]; });
+renderer.domElement.addEventListener('pointerup', e => {
+  if (!down || Math.hypot(e.clientX - down[0], e.clientY - down[1]) > 4 || tc.dragging) return;
+  const r = renderer.domElement.getBoundingClientRect();
+  mp.set((e.clientX - r.left) / r.width * 2 - 1, -(e.clientY - r.top) / r.height * 2 + 1);
+  ray.setFromCamera(mp, camera);
+  const hit = ray.intersectObjects(items.filter(t => t.mesh.visible).map(t => t.mesh), false)[0];
+  select(hit ? hit.object.userData.item : null);
+});
+
+function resize() {
+  const w = view.clientWidth, h = view.clientHeight;
+  renderer.setSize(w, h); camera.aspect = w / h; camera.updateProjectionMatrix();
+}
+window.addEventListener('resize', resize);
+(function loop() {
+  requestAnimationFrame(loop); orbit.update();
+  dl.position.copy(camera.position); dl.target.position.copy(orbit.target);
+  renderer.render(scene, camera);
+})();
+
+const cEn = document.getElementById('cEn'), cPos = document.getElementById('cPos');
+function updClip() {
+  if (box.isEmpty()) return;
+  const lo = box.min[clipAx], hi = box.max[clipAx], v = lo + (hi - lo) * cPos.value / 1000;
+  const n = new THREE.Vector3(); n[clipAx] = clipFlip ? -1 : 1;
+  plane.normal.copy(n); plane.constant = clipFlip ? v : -v;
+  items.forEach(t => {
+    const had = t.mat.clippingPlanes && t.mat.clippingPlanes.length > 0;
+    t.mat.clippingPlanes = clipOn ? [plane] : [];
+    if (had !== clipOn) t.mat.needsUpdate = true;
+  });
+  cEn.textContent = clipOn ? 'Clip on' : 'Clip off'; cEn.classList.toggle('on', clipOn);
+  document.querySelectorAll('[data-ax]').forEach(b => b.classList.toggle('on', b.dataset.ax === clipAx));
+}
+cEn.onclick = e => { e.stopPropagation(); clipOn = !clipOn; updClip(); };
+document.getElementById('cFlip').onclick = e => { e.stopPropagation(); clipFlip = !clipFlip; updClip(); };
+cPos.oninput = e => { e.stopPropagation(); if (!clipOn) clipOn = true; updClip(); };
+document.querySelectorAll('[data-ax]').forEach(b => b.onclick = e => {
+  e.stopPropagation(); clipAx = b.dataset.ax; clipOn = true; updClip();
+});
+
+document.getElementById('fileIn').addEventListener('change', e => handleFiles(e.target.files));
+
+// Stop container gestures from interfering on panel / toolbar
+const stopEv = e => e.stopPropagation();
+['click', 'pointerdown', 'pointerup', 'touchstart', 'touchend'].forEach(ev => {
+  document.getElementById('panel').addEventListener(ev, stopEv);
+  document.getElementById('toolbar').addEventListener(ev, stopEv);
+});
+</script>
+</body>
+</html>
